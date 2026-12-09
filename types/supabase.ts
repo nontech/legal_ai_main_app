@@ -40,12 +40,14 @@ export type Database = {
       }
       cases: {
         Row: {
+          analysis_job: Json | null
           case_details: Json | null
           case_type: string | null
           charges: Json | null
           created_at: string
           entity_relationship: Json | null
           game_plan: Json | null
+          game_plan_job: Json | null
           id: string
           judge: string | null
           jurisdiction: Json | null
@@ -59,12 +61,14 @@ export type Database = {
           verdict: Json | null
         }
         Insert: {
+          analysis_job?: Json | null
           case_details?: Json | null
           case_type?: string | null
           charges?: Json | null
           created_at?: string
           entity_relationship?: Json | null
           game_plan?: Json | null
+          game_plan_job?: Json | null
           id?: string
           judge?: string | null
           jurisdiction?: Json | null
@@ -78,12 +82,14 @@ export type Database = {
           verdict?: Json | null
         }
         Update: {
+          analysis_job?: Json | null
           case_details?: Json | null
           case_type?: string | null
           charges?: Json | null
           created_at?: string
           entity_relationship?: Json | null
           game_plan?: Json | null
+          game_plan_job?: Json | null
           id?: string
           judge?: string | null
           jurisdiction?: Json | null

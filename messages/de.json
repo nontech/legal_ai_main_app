@@ -913,6 +913,26 @@
         }
       }
     },
+    "streaming": {
+      "generatingTitle": "Spielplan wird erstellt...",
+      "completeTitle": "Spielplan erstellt!",
+      "generatingSubtitle": "Erstelle strategischen Aktionsplan für Ihren Fall",
+      "initializing": "Initialisiere Spielplan-Erstellung...",
+      "complete": "Abgeschlossen",
+      "steps": {
+        "initialization": "Initialisierung",
+        "opening_strategy": "Plane Eröffnungsstrategie",
+        "opening_complete": "Eröffnungsstrategie vollständig",
+        "evidence_strategy": "Entwickle Beweisstrategie",
+        "evidence_complete": "Beweisstrategie vollständig",
+        "witness_strategy": "Erstelle Zeugenstrategie",
+        "witness_complete": "Zeugenstrategie vollständig",
+        "closing_strategy": "Entwerfe Schlussplädoyer",
+        "closing_complete": "Schlussplädoyer vollständig"
+      },
+      "backgroundNote": "Sie können diese Seite verlassen. Wir arbeiten weiter und speichern das Ergebnis in Ihrem Fall.",
+      "backgroundEnded": "Die Spielplan-Erstellung wurde beendet, bevor sie fertig war. Bitte erneut versuchen."
+    },
     "streamingAnalysis": {
       "completeTitle": "Analyse abgeschlossen!",
       "analyzingTitle": "Analyse läuft...",
@@ -944,7 +964,8 @@
         "strategic_recommendations": "Strategische Empfehlungen",
         "executive_summary": "Zusammenfassung",
         "finalization": "Finalisiere Ergebnisse"
-      }
+      },
+      "backgroundNote": "Sie können diese Seite verlassen. Wir arbeiten weiter und speichern das Ergebnis in Ihrem Fall."
     },
     "verdict": {
       "title": "Gerichtsurteil",
@@ -1071,5 +1092,9 @@
     "tenancyStatusDesc": "Ihre Position im Mietstreit",
     "tenant": "Mieter",
     "landlord": "Vermieter"
+  },
+  "caseJobs": {
+    "analyzing": "Analyse läuft… {percent} %",
+    "buildingGamePlan": "Spielplan wird erstellt… {percent} %"
   }
 }

@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { NextResponse, after } from "next/server";
 import type { NextRequest } from "next/server";
 import { backendFetch, backendPaths } from "@/lib/backend";
 import { getSupabaseServerClient } from "@/lib/supabaseServer";
@@ -15,6 +15,8 @@ import {
     interpretSseBlock,
     takeCompleteSseEvents,
 } from "@/lib/analysisStream";
+import { createJobRecorder, isCaseJobRunning, parseCaseJob, type CaseJob } from "@/lib/caseJobs";
+import { createJobSink, type JobSink } from "@/lib/jobSink";
 
 // Hobby + Fluid compute allows 300s, matching Cloud Run. See lib/proxyDuration.ts.
 export const runtime = "nodejs";
@@ -46,6 +48,14 @@ export async function POST(
             return NextResponse.json(
                 { ok: false, error: "Case not found" },
                 { status: 404 }
+            );
+        }
+
+        // One analysis per case at a time. Checked before any credit is used.
+        if (isCaseJobRunning(caseData.analysis_job)) {
+            return NextResponse.json(
+                { ok: false, error: "already_running", job: parseCaseJob(caseData.analysis_job) },
+                { status: 409 }
             );
         }
 
@@ -155,275 +165,312 @@ export async function POST(
         );
         const analysisStartedAt = Date.now();
 
-        // Create a transform stream to handle the streaming response
-        const encoder = new TextEncoder();
+        const incomingAuthorization = request.headers.get("authorization");
 
-        const customReadable = new ReadableStream({
-            async start(controller) {
-                // Get a fresh Supabase client for this stream context
-                const streamSupabase = await getSupabaseServerClient();
-                let analysisSettled = false;
-                const finishAnalysis = async (
-                    outcome: "completed" | "failed",
-                    errorCode?: string
-                ) => {
-                    if (analysisSettled) return;
-                    analysisSettled = true;
-                    const duration_ms = Date.now() - analysisStartedAt;
-                    if (outcome === "completed") {
-                        await captureServerEvent(
-                            analyticsDistinctId,
-                            "analysis_completed",
-                            { duration_ms }
-                        );
-                        return;
-                    }
-                    await captureServerEvent(analyticsDistinctId, "analysis_failed", {
-                        duration_ms,
-                        error_code: errorCode ?? "unknown",
-                    });
-                };
+        // Progress is written with the same user-scoped client that saves the
+        // result, created during the request so RLS applies exactly as before.
+        const recorder = createJobRecorder(
+            async (job: CaseJob) => {
+                const { error } = await supabase
+                    .from("cases")
+                    .update({ analysis_job: job as unknown as Json })
+                    .eq("id", caseId);
+                if (error) throw new Error(error.message);
+            },
+            { kind: "analysis" }
+        );
 
-                try {
+        /**
+         * The analysis itself. Runs to the end even when the client disconnects;
+         * frames are forwarded through the sink only while someone is listening.
+         */
+        const runJob = async (sink: JobSink): Promise<void> => {
+            const send = (frame: string) => sink.send(frame);
+            let analysisSettled = false;
+            const finishAnalysis = async (
+                outcome: "completed" | "failed",
+                errorCode?: string
+            ) => {
+                if (analysisSettled) return;
+                analysisSettled = true;
+                const duration_ms = Date.now() - analysisStartedAt;
+                if (outcome === "completed") {
                     await captureServerEvent(
                         analyticsDistinctId,
-                        "analysis_started",
-                        {}
+                        "analysis_completed",
+                        { duration_ms }
                     );
-                    const analysisResponse = await backendFetch(
-                        backendPaths.analyzeCaseStreaming,
+                    return;
+                }
+                await captureServerEvent(analyticsDistinctId, "analysis_failed", {
+                    duration_ms,
+                    error_code: errorCode ?? "unknown",
+                });
+            };
+            const failWith = async (message: string, errorCode: string) => {
+                await finishAnalysis("failed", errorCode);
+                await recorder.fail(message);
+            };
+
+            try {
+                const started = recorder.start();
+                await captureServerEvent(
+                    analyticsDistinctId,
+                    "analysis_started",
+                    {}
+                );
+                // No request.signal here: a client disconnect must not abort the backend call.
+                const analysisResponse = await backendFetch(
+                    backendPaths.analyzeCaseStreaming,
+                    {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json",
+                        },
+                        body: JSON.stringify(analyzePayload),
+                        incomingAuthorization,
+                    }
+                );
+                await started;
+
+                if (!analysisResponse.ok) {
+                    await analysisResponse.text().catch(() => "");
+                    console.error("Analysis API error status:", analysisResponse.status);
+                    await captureServerEvent(
+                        analyticsDistinctId,
+                        "backend_error",
                         {
-                            method: "POST",
-                            headers: {
-                                "Content-Type": "application/json",
-                            },
-                            body: JSON.stringify(analyzePayload),
-                            incomingAuthorization: request.headers.get("authorization"),
+                            route: "/api/cases/analyze-streaming",
+                            status: analysisResponse.status,
                         }
                     );
+                    const message = `Analysis API error: ${analysisResponse.status}`;
+                    await failWith(message, `http_${analysisResponse.status}`);
+                    send(analysisErrorFrame(message));
+                    return;
+                }
 
-                    if (!analysisResponse.ok) {
-                        await analysisResponse.text().catch(() => "");
-                        console.error("Analysis API error status:", analysisResponse.status);
-                        await captureServerEvent(
-                            analyticsDistinctId,
-                            "backend_error",
-                            {
-                                route: "/api/cases/analyze-streaming",
-                                status: analysisResponse.status,
-                            }
-                        );
-                        await finishAnalysis("failed", `http_${analysisResponse.status}`);
-                        controller.enqueue(
-                            encoder.encode(
-                                `data: ${JSON.stringify({
-                                    type: "error",
-                                    message: `Analysis API error: ${analysisResponse.status}`,
-                                })}\n\n`
-                            )
-                        );
-                        controller.close();
-                        return;
-                    }
+                if (!analysisResponse.body) {
+                    const message = "No response body from analysis API";
+                    await failWith(message, "no_body");
+                    send(analysisErrorFrame(message));
+                    return;
+                }
 
-                    if (!analysisResponse.body) {
-                        await finishAnalysis("failed", "no_body");
-                        controller.enqueue(
-                            encoder.encode(
-                                `data: ${JSON.stringify({
-                                    type: "error",
-                                    message: "No response body from analysis API",
-                                })}\n\n`
-                            )
-                        );
-                        controller.close();
-                        return;
-                    }
+                const reader = analysisResponse.body.getReader();
+                const decoder = new TextDecoder();
+                let lastResult: any = null;
+                let sawComplete = false;
+                let buffer = "";
+                const streamStartedAt = Date.now();
+                const pendingFailures: Promise<void>[] = [];
 
-                    const reader = analysisResponse.body.getReader();
-                    const decoder = new TextDecoder();
-                    let lastResult: any = null;
-                    let sawComplete = false;
-                    let buffer = "";
-                    const streamStartedAt = Date.now();
-
-                    const forwardBlock = (block: string) => {
-                        for (const action of interpretSseBlock(block)) {
-                            if (action.action === "ignore") continue;
-                            if (action.action === "event" && action.type === "complete") {
+                const forwardBlock = (block: string) => {
+                    for (const action of interpretSseBlock(block)) {
+                        if (action.action === "ignore") continue;
+                        if (action.action === "event") {
+                            if (action.type === "complete") {
                                 sawComplete = true;
                                 if (action.result !== undefined) {
                                     lastResult = action.result;
                                     console.log("Captured complete analysis event");
                                 }
+                            } else if (
+                                action.type === "status" ||
+                                action.type === "reasoning" ||
+                                action.type === "error"
+                            ) {
+                                let parsed: { type?: unknown; step?: unknown; message?: unknown } = {};
+                                try {
+                                    parsed = JSON.parse(action.frame.slice(5).trim());
+                                } catch {
+                                    parsed = { type: action.type };
+                                }
+                                if (action.type === "error") {
+                                    // Analytics keep their old shape: the run is reported
+                                    // as failed ("no_result") once the stream ends.
+                                    pendingFailures.push(
+                                        recorder.fail(
+                                            typeof parsed.message === "string" && parsed.message
+                                                ? parsed.message
+                                                : "Analysis failed"
+                                        )
+                                    );
+                                } else {
+                                    recorder.event(parsed);
+                                }
                             }
-                            controller.enqueue(encoder.encode(action.frame));
                         }
-                    };
+                        send(action.frame);
+                    }
+                };
 
-                    const readOrDeadline = () => {
-                        let timer: ReturnType<typeof setTimeout> | undefined;
-                        const readPromise = reader.read().then(
-                            (chunk) => ({ timedOut: false as const, chunk }),
-                            () => ({
-                                timedOut: false as const,
-                                chunk: { done: true as const, value: undefined },
-                            }),
+                const readOrDeadline = () => {
+                    let timer: ReturnType<typeof setTimeout> | undefined;
+                    const readPromise = reader.read().then(
+                        (chunk) => ({ timedOut: false as const, chunk }),
+                        () => ({
+                            timedOut: false as const,
+                            chunk: { done: true as const, value: undefined },
+                        }),
+                    );
+                    const timeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
+                        const waitMs = Math.max(
+                            0,
+                            streamStartedAt + analysisProxyDeadlineMs() - Date.now(),
                         );
-                        const timeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
-                            const waitMs = Math.max(
-                                0,
-                                streamStartedAt + analysisProxyDeadlineMs() - Date.now(),
-                            );
-                            timer = setTimeout(() => resolve({ timedOut: true }), waitMs);
-                        });
-                        return Promise.race([readPromise, timeoutPromise]).finally(() => {
-                            if (timer) clearTimeout(timer);
-                        });
-                    };
+                        timer = setTimeout(() => resolve({ timedOut: true }), waitMs);
+                    });
+                    return Promise.race([readPromise, timeoutPromise]).finally(() => {
+                        if (timer) clearTimeout(timer);
+                    });
+                };
 
-                    try {
-                        while (true) {
-                            if (analysisDurationExceeded(streamStartedAt, Date.now(), sawComplete)) {
-                                await reader.cancel().catch(() => undefined);
-                                controller.enqueue(
-                                    encoder.encode(analysisErrorFrame(ANALYSIS_TOO_LONG_MESSAGE)),
-                                );
-                                await finishAnalysis("failed", "timeout");
-                                controller.close();
+                try {
+                    while (true) {
+                        if (analysisDurationExceeded(streamStartedAt, Date.now(), sawComplete)) {
+                            await reader.cancel().catch(() => undefined);
+                            send(analysisErrorFrame(ANALYSIS_TOO_LONG_MESSAGE));
+                            await failWith(ANALYSIS_TOO_LONG_MESSAGE, "timeout");
+                            return;
+                        }
+
+                        const next = await readOrDeadline();
+                        if (next.timedOut || analysisDurationExceeded(streamStartedAt, Date.now(), sawComplete)) {
+                            await reader.cancel().catch(() => undefined);
+                            if (!sawComplete) {
+                                send(analysisErrorFrame(ANALYSIS_TOO_LONG_MESSAGE));
+                                await failWith(ANALYSIS_TOO_LONG_MESSAGE, "timeout");
                                 return;
                             }
-
-                            const next = await readOrDeadline();
-                            if (next.timedOut || analysisDurationExceeded(streamStartedAt, Date.now(), sawComplete)) {
-                                await reader.cancel().catch(() => undefined);
-                                if (!sawComplete) {
-                                    controller.enqueue(
-                                        encoder.encode(analysisErrorFrame(ANALYSIS_TOO_LONG_MESSAGE)),
-                                    );
-                                    await finishAnalysis("failed", "timeout");
-                                    controller.close();
-                                    return;
-                                }
-                                break;
-                            }
-
-                            const { done, value } = next.chunk;
-                            if (done) break;
-
-                            buffer += decoder.decode(value, { stream: true });
-                            const split = takeCompleteSseEvents(buffer);
-                            buffer = split.rest;
-                            for (const event of split.events) {
-                                forwardBlock(event);
-                            }
+                            break;
                         }
 
-                        buffer += decoder.decode();
-                        if (buffer.trim()) {
-                            forwardBlock(buffer);
-                        }
-                    } finally {
-                        try {
-                            reader.releaseLock();
-                        } catch {
-                            // cancel() already released the reader.
+                        const { done, value } = next.chunk;
+                        if (done) break;
+
+                        buffer += decoder.decode(value, { stream: true });
+                        const split = takeCompleteSseEvents(buffer);
+                        buffer = split.rest;
+                        for (const event of split.events) {
+                            forwardBlock(event);
                         }
                     }
 
-                    console.log("Stream reading completed. lastResult exists:", !!lastResult);
-
-                    // After streaming is complete, update the database with final result
-                    if (lastResult) {
-                        console.log("Starting database update with final analysis result");
-                        console.log("CaseId:", caseId);
-                        console.log("Result keys:", Object.keys(lastResult));
-
-                        try {
-                            const updateRow: {
-                                result: typeof lastResult;
-                                entity_relationship?: Json;
-                            } = { result: lastResult };
-                            if (
-                                lastResult &&
-                                typeof lastResult === "object" &&
-                                "case_entity_relationships" in lastResult
-                            ) {
-                                const raw = (
-                                    lastResult as {
-                                        case_entity_relationships?: Json;
-                                    }
-                                ).case_entity_relationships;
-                                updateRow.entity_relationship =
-                                    raw === undefined ? null : raw;
-                            }
-
-                            const { data: updateData, error: updateError } = await streamSupabase
-                                .from("cases")
-                                .update(updateRow)
-                                .eq("id", caseId)
-                                .select();
-
-                            if (updateError) {
-                                console.error(
-                                    "Failed to update case with analysis result:",
-                                    updateError.message,
-                                    updateError.details,
-                                    updateError.hint
-                                );
-                                // Still send the error but don't throw to allow stream to close gracefully
-                                controller.enqueue(
-                                    encoder.encode(
-                                        `data: ${JSON.stringify({
-                                            type: "warning",
-                                            message: "Result saved but database update failed. Result may need to be regenerated.",
-                                        })}\n\n`
-                                    )
-                                );
-                            } else {
-                                console.log(
-                                    "Successfully saved streaming analysis result to database for case:",
-                                    caseId,
-                                    "Updated rows:",
-                                    updateData?.length
-                                );
-                            }
-                        } catch (dbError) {
-                            console.error("Database update threw exception:", dbError);
-                            controller.enqueue(
-                                encoder.encode(
-                                    `data: ${JSON.stringify({
-                                        type: "warning",
-                                        message: "Database error occurred while saving results.",
-                                    })}\n\n`
-                                )
-                            );
-                        }
-                    } else {
-                        console.warn("No lastResult to save to database");
-                        await finishAnalysis("failed", "no_result");
+                    buffer += decoder.decode();
+                    if (buffer.trim()) {
+                        forwardBlock(buffer);
                     }
-
-                    await finishAnalysis("completed");
-                    console.log("Closing stream controller");
-                    controller.close();
-                } catch (error) {
-                    console.error("Streaming error:", error);
-                    await finishAnalysis("failed", "stream_error");
-                    const errorMessage =
-                        error instanceof Error ? error.message : "Unknown error";
-                    controller.enqueue(
-                        encoder.encode(
-                            `data: ${JSON.stringify({
-                                type: "error",
-                                message: errorMessage,
-                            })}\n\n`
-                        )
-                    );
-                    controller.close();
+                } finally {
+                    try {
+                        reader.releaseLock();
+                    } catch {
+                        // cancel() already released the reader.
+                    }
+                    await Promise.all(pendingFailures);
                 }
-            },
+
+                console.log("Stream reading completed. lastResult exists:", !!lastResult);
+
+                // After streaming is complete, update the database with final result
+                if (lastResult) {
+                    console.log("Saving final analysis result for case", caseId);
+
+                    try {
+                        const updateRow: {
+                            result: typeof lastResult;
+                            entity_relationship?: Json;
+                        } = { result: lastResult };
+                        if (
+                            lastResult &&
+                            typeof lastResult === "object" &&
+                            "case_entity_relationships" in lastResult
+                        ) {
+                            const raw = (
+                                lastResult as {
+                                    case_entity_relationships?: Json;
+                                }
+                            ).case_entity_relationships;
+                            updateRow.entity_relationship =
+                                raw === undefined ? null : raw;
+                        }
+
+                        const { data: updateData, error: updateError } = await supabase
+                            .from("cases")
+                            .update(updateRow)
+                            .eq("id", caseId)
+                            .select("id");
+
+                        if (updateError) {
+                            console.error(
+                                "Failed to update case with analysis result:",
+                                updateError.message,
+                                updateError.details,
+                                updateError.hint
+                            );
+                            await recorder.fail("The result could not be saved to the case.");
+                            // Still send the warning but don't throw to allow stream to close gracefully
+                            send(
+                                `data: ${JSON.stringify({
+                                    type: "warning",
+                                    message: "Result saved but database update failed. Result may need to be regenerated.",
+                                })}\n\n`
+                            );
+                        } else {
+                            console.log(
+                                "Successfully saved streaming analysis result to database for case:",
+                                caseId,
+                                "Updated rows:",
+                                updateData?.length
+                            );
+                            await recorder.complete();
+                        }
+                    } catch (dbError) {
+                        console.error(
+                            "Database update threw exception:",
+                            dbError instanceof Error ? dbError.message : "unknown"
+                        );
+                        await recorder.fail("The result could not be saved to the case.");
+                        send(
+                            `data: ${JSON.stringify({
+                                type: "warning",
+                                message: "Database error occurred while saving results.",
+                            })}\n\n`
+                        );
+                    }
+                } else {
+                    console.warn("No lastResult to save to database");
+                    await failWith("The analysis ended without a result.", "no_result");
+                }
+
+                await finishAnalysis("completed");
+            } catch (error) {
+                console.error(
+                    "Streaming error:",
+                    error instanceof Error ? error.message : "unknown"
+                );
+                const errorMessage =
+                    error instanceof Error ? error.message : "Unknown error";
+                await failWith(errorMessage, "stream_error");
+                send(analysisErrorFrame(errorMessage));
+            } finally {
+                console.log("Closing stream controller");
+                sink.close();
+            }
+        };
+
+        // Start the work now, independent of the response stream, and keep the
+        // function alive until it finishes (waitUntil on Vercel). maxDuration
+        // still bounds the whole job.
+        const sink = createJobSink();
+        const jobPromise = runJob(sink).catch((error: unknown) => {
+            console.error(
+                "Analysis job crashed:",
+                error instanceof Error ? error.message : "unknown"
+            );
         });
+        after(jobPromise);
+        const customReadable = sink.stream;
 
         return new NextResponse(customReadable, {
             headers: {

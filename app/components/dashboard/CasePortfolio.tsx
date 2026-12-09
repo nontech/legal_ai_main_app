@@ -4,6 +4,9 @@ import { useState, useEffect } from "react";
 import { useRouter, useParams } from "next/navigation";
 import { useTranslations } from "next-intl";
 import LogoLoader from "../LogoLoader";
+import CaseJobBadge from "../CaseJobBadge";
+import { CASE_JOB_PAGE_POLL_MS } from "@/hooks/useCaseJobs";
+import { isCaseJobRunning, parseCaseJob, type CaseJob } from "@/lib/caseJobs";
 
 interface DBCase {
   id: string;
@@ -14,6 +17,8 @@ interface DBCase {
   created_at: string;
   owner_id?: string | null;
   result?: any;
+  analysis_job?: unknown;
+  game_plan_job?: unknown;
 }
 
 interface Case {
@@ -27,6 +32,8 @@ interface Case {
   priority: "High" | "Medium" | "Low";
   documents: number;
   lastUpdated: string;
+  analysisJob: CaseJob | null;
+  gamePlanJob: CaseJob | null;
 }
 
 // Map DB case to UI case
@@ -69,12 +76,14 @@ function mapDBCaseToUI(dbCase: DBCase): Case {
     priority: "Medium",
     documents: 0,
     lastUpdated,
+    analysisJob: parseCaseJob(dbCase.analysis_job),
+    gamePlanJob: parseCaseJob(dbCase.game_plan_job),
   };
 }
 
-// Only show cases that have analysis results
+// Only show cases that have analysis results, or whose first analysis is running
 function isValidCase(dbCase: DBCase): boolean {
-  return Boolean(dbCase?.id && dbCase?.result);
+  return Boolean(dbCase?.id && (dbCase?.result || isCaseJobRunning(dbCase?.analysis_job)));
 }
 
 export default function CasePortfolio() {
@@ -124,6 +133,47 @@ export default function CasePortfolio() {
 
     fetchCases();
   }, []);
+
+  // While a case has a running job, poll it every 5 s so its badge turns into
+  // the result without a reload.
+  const runningIds = cases
+    .filter((c) => isCaseJobRunning(c.analysisJob) || isCaseJobRunning(c.gamePlanJob))
+    .map((c) => c.id)
+    .join(",");
+  useEffect(() => {
+    if (!runningIds) return;
+    const ids = runningIds.split(",");
+    let cancelled = false;
+    const timer = setInterval(async () => {
+      const updates = await Promise.all(
+        ids.map(async (id) => {
+          try {
+            const res = await fetch(`/api/cases/${id}`, { cache: "no-store" });
+            const json = await res.json();
+            return json?.ok && json.data ? (json.data as DBCase) : null;
+          } catch {
+            return null;
+          }
+        })
+      );
+      if (cancelled) return;
+      setCases((prev) =>
+        prev.map((c) => {
+          const row = updates.find((u) => u?.id === c.id);
+          if (!row) return c;
+          return {
+            ...c,
+            analysisJob: parseCaseJob(row.analysis_job),
+            gamePlanJob: parseCaseJob(row.game_plan_job),
+          };
+        })
+      );
+    }, CASE_JOB_PAGE_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [runningIds]);
 
   const filteredCases = cases.filter((case_) => {
     const matchesSearch =
@@ -302,6 +352,11 @@ export default function CasePortfolio() {
                     {case_.type}
                   </td>
                   <td className="px-6 py-4 whitespace-nowrap">
+                    {isCaseJobRunning(case_.analysisJob) ? (
+                      <CaseJobBadge kind="analysis" job={case_.analysisJob} />
+                    ) : isCaseJobRunning(case_.gamePlanJob) ? (
+                      <CaseJobBadge kind="game_plan" job={case_.gamePlanJob} />
+                    ) : (
                     <span
                       className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold ${case_.status === "Active"
                         ? "bg-green-100 text-green-800"
@@ -312,6 +367,7 @@ export default function CasePortfolio() {
                     >
                       {case_.status}
                     </span>
+                    )}
                   </td>
                   <td className="px-6 py-4 text-sm text-ink-600">
                     {case_.yourRole}

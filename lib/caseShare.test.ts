@@ -60,3 +60,26 @@ describe("shared case view", () => {
     assert.equal(serialized.includes("lease.pdf"), false);
   });
 });
+
+describe("shared case view and background jobs", () => {
+  it("never exposes the analysis or game plan job records", () => {
+    const view = toSharedCaseView({
+      case_type: "civil",
+      role: "tenant",
+      result: { ok: true },
+      game_plan: null,
+      analysis_job: { status: "running", started_at: "2026-12-09T12:00:00.000Z" },
+      game_plan_job: { status: "failed", started_at: "2026-12-09T12:00:00.000Z" },
+    } as Parameters<typeof toSharedCaseView>[0]);
+    assert.equal("analysis_job" in view, false);
+    assert.equal("game_plan_job" in view, false);
+    assert.deepEqual(Object.keys(view).sort(), [
+      "case_type",
+      "game_plan",
+      "jurisdiction",
+      "result",
+      "role",
+      "title",
+    ]);
+  });
+});

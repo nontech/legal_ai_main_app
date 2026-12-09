@@ -4,6 +4,17 @@ import { useEffect, useState, useRef } from "react";
 import { useTranslations, useLocale } from "next-intl";
 import CreditLimitDialog from "./CreditLimitDialog";
 import LogoLoader from "./LogoLoader";
+import {
+    caseJobPercent,
+    isCaseJobRunning,
+    parseCaseJob,
+    type CaseJob,
+} from "@/lib/caseJobs";
+
+/** How often the modal polls the case row while a job runs in the background. */
+const JOB_POLL_MS = 4_000;
+/** Without a job record (column not migrated yet), give up after this many polls. */
+const MISSING_JOB_MAX_POLLS = 5;
 
 interface GamePlanEvent {
     type: "status" | "reasoning" | "result" | "complete" | "error" | "message";
@@ -64,9 +75,12 @@ export default function StreamingGamePlanDisplay({
     const scrollContainerRef = useRef<HTMLDivElement>(null);
     const streamStartedRef = useRef(false);
     const lastResultRef = useRef<any>(null);
+    const runIdRef = useRef(0);
 
     useEffect(() => {
         if (!isOpen || !caseId) {
+            // Closing only stops this browser from listening; the server keeps working.
+            runIdRef.current += 1;
             setEvents([]);
             setProgress(0);
             setAllComplete(false);
@@ -82,7 +96,111 @@ export default function StreamingGamePlanDisplay({
         startGamePlanGeneration();
     }, [isOpen, caseId, case_analysis, case_info]);
 
+    /**
+     * Follow a game plan that keeps running on the server (409 already_running,
+     * a broken stream, or a job started elsewhere) by polling the case row.
+     */
+    const followJob = async (initialJob: CaseJob | null, runId: number) => {
+        const stillCurrent = () => runIdRef.current === runId;
+        let lastStepKey: string | null = null;
+        let missingJobPolls = 0;
+
+        const applyJob = (job: CaseJob) => {
+            const percent = Math.min(99, caseJobPercent(job));
+            setProgress((current) => Math.max(current, percent));
+            if (!job.step) return;
+            const key = `${job.step}|${job.message ?? ""}`;
+            if (key === lastStepKey) return;
+            lastStepKey = key;
+            setEvents((prev) => [
+                ...prev,
+                { type: "status", step: job.step ?? undefined, message: job.message ?? "" },
+            ]);
+        };
+
+        const finishWithResult = (result: any) => {
+            lastResultRef.current = result;
+            setProgress(100);
+            setAllComplete(true);
+        };
+
+        const failJob = (message: string) => {
+            setEvents((prev) => [...prev, { type: "error", message }]);
+            setAllComplete(true);
+        };
+
+        if (initialJob) applyJob(initialJob);
+
+        while (stillCurrent()) {
+            await new Promise((resolve) => setTimeout(resolve, JOB_POLL_MS));
+            if (!stillCurrent()) return;
+
+            let row: { game_plan?: unknown; game_plan_job?: unknown } | null = null;
+            try {
+                const res = await fetch(`/api/cases/${caseId}`, { cache: "no-store" });
+                const json = await res.json();
+                if (json?.ok && json.data) row = json.data;
+            } catch {
+                row = null;
+            }
+            if (!stillCurrent()) return;
+            if (!row) continue;
+
+            const job = parseCaseJob(row.game_plan_job);
+            if (!job) {
+                // No job record (column not migrated yet): fall back to the game_plan column.
+                missingJobPolls += 1;
+                if (row.game_plan) {
+                    finishWithResult(row.game_plan);
+                    return;
+                }
+                if (missingJobPolls >= MISSING_JOB_MAX_POLLS) {
+                    failJob(t("backgroundEnded"));
+                    return;
+                }
+                continue;
+            }
+            if (job.status === "completed") {
+                if (row.game_plan) finishWithResult(row.game_plan);
+                else failJob(t("backgroundEnded"));
+                return;
+            }
+            if (job.status === "failed") {
+                failJob(job.error || t("backgroundEnded"));
+                return;
+            }
+            if (!isCaseJobRunning(job)) {
+                // A "running" record this old is dead.
+                failJob(t("backgroundEnded"));
+                return;
+            }
+            applyJob(job);
+        }
+    };
+
     const startGamePlanGeneration = async () => {
+        const runId = runIdRef.current;
+        const stillCurrent = () => runIdRef.current === runId;
+        let streamOpened = false;
+        let sawTerminalEvent = false;
+
+        // A game plan may already be running for this case (another tab, the
+        // mobile app, or a reload): attach to it instead of starting a new run.
+        try {
+            const existing = await fetch(`/api/cases/${caseId}`, { cache: "no-store" });
+            if (existing.ok) {
+                const json = await existing.json();
+                const job = parseCaseJob(json?.data?.game_plan_job);
+                if (stillCurrent() && job && isCaseJobRunning(job)) {
+                    await followJob(job, runId);
+                    return;
+                }
+            }
+        } catch {
+            /* fall through and start a new run */
+        }
+        if (!stillCurrent()) return;
+
         try {
             console.log("Fetching game plan generation API");
             const response = await fetch("/api/game-plan/generate", {
@@ -99,6 +217,18 @@ export default function StreamingGamePlanDisplay({
             console.log("Response status:", response.status, response.ok);
 
             if (!response.ok) {
+                if (response.status === 409) {
+                    // Already running on the server: follow it instead of failing.
+                    let job: CaseJob | null = null;
+                    try {
+                        const errJson = await response.json();
+                        job = parseCaseJob(errJson?.job);
+                    } catch {
+                        /* ignore */
+                    }
+                    await followJob(job, runId);
+                    return;
+                }
                 if (response.status === 402) {
                     let message = "You have reached your daily game plan limit. Your credits reset at midnight UTC.";
                     try {
@@ -125,6 +255,7 @@ export default function StreamingGamePlanDisplay({
             if (!reader) {
                 throw new Error("No response body");
             }
+            streamOpened = true;
 
             const decoder = new TextDecoder();
             let buffer = "";
@@ -143,7 +274,7 @@ export default function StreamingGamePlanDisplay({
             const totalSteps = stepsList.length;
 
             try {
-                while (true) {
+                while (stillCurrent()) {
                     const { done, value } = await reader.read();
                     if (done) {
                         console.log("Game plan stream ended");
@@ -174,6 +305,7 @@ export default function StreamingGamePlanDisplay({
 
                                 // Handle completion
                                 if (event.type === "complete" && event.result) {
+                                    sawTerminalEvent = true;
                                     console.log("Game plan generation complete");
                                     lastResultRef.current = event.result;
                                     completionHandled = true;
@@ -183,6 +315,7 @@ export default function StreamingGamePlanDisplay({
 
                                 // Handle errors - event already added above; set complete and exit
                                 if (event.type === "error") {
+                                    sawTerminalEvent = true;
                                     setAllComplete(true);
                                     return;
                                 }
@@ -193,14 +326,23 @@ export default function StreamingGamePlanDisplay({
                     }
                 }
 
-                if (!completionHandled) {
-                    setProgress(100);
-                    setAllComplete(true);
+                if (!completionHandled && stillCurrent()) {
+                    // The stream ended without complete/error. The server keeps
+                    // working, so follow its progress on the case row.
+                    sawTerminalEvent = true;
+                    await followJob(null, runId);
                 }
             } finally {
                 reader.releaseLock();
             }
         } catch (err) {
+            if (!stillCurrent()) return;
+            if (streamOpened && !sawTerminalEvent) {
+                // The connection broke mid-stream; the server keeps working.
+                sawTerminalEvent = true;
+                await followJob(null, runId);
+                return;
+            }
             const errorMessage =
                 err instanceof Error ? err.message : "Unknown error occurred";
             console.error("Game plan generation error:", errorMessage);
@@ -320,6 +462,11 @@ export default function StreamingGamePlanDisplay({
                         <div className="mt-2 text-xs text-primary-100 text-right">
                             {progress}% {t("complete")}
                         </div>
+                        {!allComplete && (
+                            <p className="mt-2 text-xs text-primary-100">
+                                {t("backgroundNote")}
+                            </p>
+                        )}
                     </div>
 
                     {/* Content - Event stream */}

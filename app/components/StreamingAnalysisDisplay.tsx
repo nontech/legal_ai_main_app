@@ -10,6 +10,19 @@ import {
     ANALYSIS_PIPELINE_STEP_ORDER,
     monotonicAnalysisProgress,
 } from "@/lib/analysisStream";
+import {
+    ANALYSIS_STEP_GROUPING,
+    analysisBaseStep,
+    caseJobPercent,
+    isCaseJobRunning,
+    parseCaseJob,
+    type CaseJob,
+} from "@/lib/caseJobs";
+
+/** How often the modal polls the case row while a job runs in the background. */
+const JOB_POLL_MS = 4_000;
+/** Without a job record (column not migrated yet), give up after this many polls. */
+const MISSING_JOB_MAX_POLLS = 5;
 
 // Hook for typing animation
 function useTypingAnimation(text: string, speed: number = 30) {
@@ -203,29 +216,8 @@ interface StreamingAnalysisDisplayProps {
     onClose: () => void;
 }
 
-// Map of step variants to their base step for grouping
-const stepGrouping: Record<string, string> = {
-    // Backend often sends these for the warm-up phase; normalize to `status` so sort order stays first
-    Initialization: "status",
-    initialization: "status",
-    initializing: "status",
-    entity_relationships: "entity_relationships",
-    entity_relationships_complete: "entity_relationships",
-    charges_analysis: "charges_analysis",
-    rag_retrieval: "precedent_retrieval",
-    precedent_extraction: "precedent_retrieval",
-    llm_precedent_generation: "precedent_retrieval",
-    outcome_prediction: "outcome_prediction",
-    outcome_prediction_complete: "outcome_prediction",
-    factors_analysis: "factors_analysis",
-    factors_analysis_complete: "factors_analysis",
-    legal_assessment: "legal_assessment",
-    legal_assessment_complete: "legal_assessment",
-    strategic_recommendations: "strategic_recommendations",
-    strategic_recommendations_complete: "strategic_recommendations",
-    executive_summary: "executive_summary",
-    executive_summary_complete: "executive_summary",
-};
+// Map of step variants to their base step for grouping (shared with the job recorder)
+const stepGrouping: Record<string, string> = ANALYSIS_STEP_GROUPING;
 
 const stepIcons: Record<string, string> = {
     status: "⚙️",
@@ -474,6 +466,157 @@ export default function StreamingAnalysisDisplay({
                 }, ANALYSIS_IDLE_ABORT_MS);
             };
 
+            const failJob = (message: string) => {
+                setCanRetry(true);
+                setStillWorking(false);
+                setError(message);
+                setIsLoading(false);
+            };
+
+            /**
+             * Follow a job that keeps running on the server (409 already_running,
+             * a broken stream, or a job started elsewhere) by polling the case row.
+             */
+            const followJob = async (initialJob: CaseJob | null) => {
+                setIsLoading(true);
+                setError(null);
+                setCanRetry(false);
+                setStillWorking(false);
+                let lastStepKey: string | null = null;
+                let missingJobPolls = 0;
+
+                const applyJob = (job: CaseJob) => {
+                    const percent = Math.min(99, caseJobPercent(job));
+                    setProgress((current) => Math.max(current, percent));
+                    if (!job.step && !job.message) return;
+                    const baseStep = analysisBaseStep(job.step);
+                    const message = job.message?.trim() ?? "";
+                    const key = `${baseStep}|${message}`;
+                    if (key === lastStepKey) return;
+                    lastStepKey = key;
+                    const rank = pipelineStepRank(baseStep);
+                    const stepDone = Boolean(job.step && job.step.includes("_complete"));
+                    setGroupedSteps((prev) => {
+                        const updated = new Map(prev);
+                        for (const [k, s] of updated) {
+                            if (pipelineStepRank(s.baseStep) < rank && s.status !== "completed") {
+                                updated.set(k, { ...s, status: "completed" });
+                            }
+                        }
+                        const existing = updated.get(baseStep);
+                        if (!existing) {
+                            updated.set(baseStep, {
+                                baseStep,
+                                status: stepDone ? "completed" : "in_progress",
+                                messages: [],
+                                pendingMessages: message ? [message] : [],
+                                currentMessageIndex: 0,
+                                icon: stepIcons[baseStep] || "📌",
+                                label: stepLabels[baseStep] || baseStep,
+                            });
+                        } else {
+                            const all = [...existing.messages, ...existing.pendingMessages];
+                            const addMessage = message && all[all.length - 1] !== message;
+                            updated.set(baseStep, {
+                                ...existing,
+                                status: stepDone ? "completed" : existing.status,
+                                pendingMessages: addMessage
+                                    ? [...existing.pendingMessages, message]
+                                    : existing.pendingMessages,
+                            });
+                        }
+                        return updated;
+                    });
+                };
+
+                const finishWithResult = (result: any) => {
+                    setGroupedSteps((prev) => {
+                        const updated = new Map(prev);
+                        for (const [k, s] of updated) {
+                            if (s.status !== "completed") updated.set(k, { ...s, status: "completed" });
+                        }
+                        return updated;
+                    });
+                    lastResultRef.current = result;
+                    setError(null);
+                    setCanRetry(false);
+                    setStillWorking(false);
+                    setProgress(100);
+                    setIsComplete(true);
+                    setIsLoading(false);
+                    onCompleteRef.current?.(result);
+                };
+
+                if (initialJob) applyJob(initialJob);
+
+                while (stillCurrent()) {
+                    await new Promise((resolve) => setTimeout(resolve, JOB_POLL_MS));
+                    if (!stillCurrent()) return;
+
+                    let row: { result?: unknown; analysis_job?: unknown } | null = null;
+                    try {
+                        const res = await fetch(`/api/cases/${caseId}`, { cache: "no-store" });
+                        const json = await res.json();
+                        if (json?.ok && json.data) row = json.data;
+                    } catch {
+                        row = null;
+                    }
+                    if (!stillCurrent()) return;
+                    if (!row) continue;
+
+                    const job = parseCaseJob(row.analysis_job);
+                    if (!job) {
+                        // No job record (column not migrated yet): fall back to the result column.
+                        missingJobPolls += 1;
+                        if (row.result) {
+                            finishWithResult(row.result);
+                            return;
+                        }
+                        if (missingJobPolls >= MISSING_JOB_MAX_POLLS) {
+                            failJob(t("endedError"));
+                            return;
+                        }
+                        continue;
+                    }
+                    if (job.status === "completed") {
+                        if (row.result) finishWithResult(row.result);
+                        else failJob(t("endedError"));
+                        return;
+                    }
+                    if (job.status === "failed") {
+                        failJob(job.error || t("endedError"));
+                        return;
+                    }
+                    if (!isCaseJobRunning(job)) {
+                        // A "running" record this old is dead.
+                        failJob(t("idleError"));
+                        return;
+                    }
+                    applyJob(job);
+                }
+            };
+
+            // A job may already be running for this case (another tab, the mobile
+            // app, or a page reload): attach to it instead of starting a new run.
+            try {
+                const existing = await fetch(`/api/cases/${caseId}`, {
+                    cache: "no-store",
+                    signal: abortController.signal,
+                });
+                if (existing.ok) {
+                    const json = await existing.json();
+                    const job = parseCaseJob(json?.data?.analysis_job);
+                    if (stillCurrent() && job && isCaseJobRunning(job)) {
+                        await followJob(job);
+                        return;
+                    }
+                }
+            } catch {
+                /* fall through and start a new run */
+            }
+            if (!stillCurrent() || abortController.signal.aborted) return;
+            let streamOpened = false;
+
             try {
                 const response = await fetch("/api/cases/analyze-streaming", {
                     method: "POST",
@@ -483,6 +626,18 @@ export default function StreamingAnalysisDisplay({
                 });
 
                 if (!response.ok) {
+                    if (response.status === 409) {
+                        // Already running on the server: follow it instead of failing.
+                        let job: CaseJob | null = null;
+                        try {
+                            const errJson = await response.json();
+                            job = parseCaseJob(errJson?.job);
+                        } catch {
+                            /* ignore */
+                        }
+                        await followJob(job);
+                        return;
+                    }
                     if (response.status === 402) {
                         let message = "You have reached your daily analysis limit. Your credits reset at midnight UTC.";
                         try {
@@ -509,6 +664,7 @@ export default function StreamingAnalysisDisplay({
                 if (!reader) {
                     throw new Error("No response body");
                 }
+                streamOpened = true;
 
                 const decoder = new TextDecoder();
                 let buffer = "";
@@ -657,14 +813,9 @@ export default function StreamingAnalysisDisplay({
                         return;
                     }
 
-                    // If stream ended without handling completion, try to fetch result from database
+                    // The stream ended (or went idle) without complete/error. The job keeps
+                    // running on the server, so follow its progress on the case row.
                     if (!completionHandled) {
-                        if (stopReason.current === "idle") {
-                            setCanRetry(true);
-                            setStillWorking(false);
-                            setError(t("idleError"));
-                            setIsLoading(false);
-                        }
                         if (lastResult) {
                             console.log("Stream ended, forcing completion with lastResult");
                             setProgress(100);
@@ -672,77 +823,9 @@ export default function StreamingAnalysisDisplay({
                             setIsLoading(false);
                             onCompleteRef.current?.(lastResult);
                         } else {
-                            console.warn("Stream ended without complete event, fetching result from database...");
-
-                            setGroupedSteps((prev) => {
-                                const updated = new Map(prev);
-                                updated.set("finalization", {
-                                    baseStep: "finalization",
-                                    status: "in_progress",
-                                    messages: [],
-                                    pendingMessages: [t("steps.finalization") + "..."],
-                                    currentMessageIndex: 0,
-                                    icon: "✨",
-                                    label: t("steps.finalization"),
-                                });
-                                return updated;
-                            });
-
-                            // Retry fetching from database with exponential backoff
-                            const maxRetries = 5;
-                            let retryCount = 0;
-                            let resultFetched = false;
-
-                            while (stillCurrent() && retryCount < maxRetries && !resultFetched) {
-                                const waitTime = Math.min(1000 * Math.pow(1.5, retryCount), 5000);
-                                console.log(`Attempt ${retryCount + 1}/${maxRetries} - waiting ${waitTime}ms...`);
-
-                                if (retryCount > 0) {
-                                    setGroupedSteps((prev) => {
-                                        const updated = new Map(prev);
-                                        const finStep = updated.get("finalization");
-                                        if (finStep) {
-                                            finStep.pendingMessages = [`Finalizing results (${retryCount + 1}/${maxRetries})...`];
-                                            finStep.currentMessageIndex = finStep.messages.length;
-                                        }
-                                        return updated;
-                                    });
-                                }
-
-                                await new Promise(resolve => setTimeout(resolve, waitTime));
-
-                                try {
-                                    const response = await fetch(`/api/cases/${caseId}`);
-                                    const data = await response.json();
-
-                                    if (data.ok && data.data?.result) {
-                                        console.log(`Successfully fetched result from database on attempt ${retryCount + 1}`);
-                                        setError(null);
-                                        setCanRetry(false);
-                                        setProgress(100);
-                                        setIsComplete(true);
-                                        setIsLoading(false);
-                                        onCompleteRef.current?.(data.data.result);
-                                        resultFetched = true;
-                                        break;
-                                    } else {
-                                        console.log(`Attempt ${retryCount + 1}: No result yet in database`);
-                                    }
-                                } catch (fetchError) {
-                                    console.error(`Attempt ${retryCount + 1} failed:`, fetchError);
-                                }
-
-                                retryCount++;
-                            }
-
-                            if (!resultFetched) {
-                                console.error("Failed to fetch result after all retries");
-                                setCanRetry(true);
-                                setStillWorking(false);
-                                setError(stopReason.current === "idle" ? t("idleError") : t("endedError"));
-                                setIsLoading(false);
-                                return;
-                            }
+                            clearIdleTimers();
+                            sawTerminalEvent = true;
+                            await followJob(null);
                         }
                     }
                 } finally {
@@ -755,6 +838,13 @@ export default function StreamingAnalysisDisplay({
                 }
             } catch (err) {
                 if (!stillCurrent() || (abortController.signal.aborted && stopReason.current !== "idle")) {
+                    return;
+                }
+                if (streamOpened && !sawTerminalEvent) {
+                    // The connection broke mid-stream; the server keeps working.
+                    clearIdleTimers();
+                    sawTerminalEvent = true;
+                    await followJob(null);
                     return;
                 }
                 if (stopReason.current === "idle") {
@@ -897,6 +987,11 @@ export default function StreamingAnalysisDisplay({
                         <div className="mt-2 text-xs text-primary-100 text-right">
                             {progress}% {t("complete")}
                         </div>
+                        {!isComplete && !error && (
+                            <p className="mt-2 text-xs text-primary-100">
+                                {t("backgroundNote")}
+                            </p>
+                        )}
                     </div>
 
                     {/* Content */}

@@ -6,6 +6,8 @@ import CaseEntityRelationshipsDialog from "./CaseEntityRelationshipsDialog";
 import LogoLoader from "./LogoLoader";
 import { useSetHeaderActions } from "./CaseHeaderActionsContext";
 import StreamingAnalysisDisplay from "./StreamingAnalysisDisplay";
+import CaseJobBadge from "./CaseJobBadge";
+import { useCaseJobs } from "@/hooks/useCaseJobs";
 
 const CASE_UPDATED_EVENT = "case-updated";
 export const CASE_REGENERATED_EVENT = "case-regenerated";
@@ -52,6 +54,14 @@ export default function RegenerateHeaderButton({
     }
   }, [caseId]);
 
+  // A regeneration may be running in the background (another tab, the mobile
+  // app, or a closed modal): hide Regenerate and show its progress instead.
+  const caseJobs = useCaseJobs(caseId, caseRow, () => {
+    void fetchCaseRow();
+  });
+  const analysisRunning = caseJobs.analysisRunning;
+  const analysisJob = caseJobs.analysisJob;
+
   const openEntityDialog = useCallback(async () => {
     await fetchCaseRow();
     setEntityDialogOpen(true);
@@ -95,7 +105,9 @@ export default function RegenerateHeaderButton({
   const handleStreamingClose = useCallback(() => {
     setIsStreamingOpen(false);
     setIsRegenerating(false);
-  }, []);
+    // The job keeps running on the server; refresh so the badge shows.
+    void fetchCaseRow();
+  }, [fetchCaseRow]);
 
   useEffect(() => {
     if (!setHeaderActions) return;
@@ -117,6 +129,9 @@ export default function RegenerateHeaderButton({
             {tResults("entityRelationships.openPage")}
           </span>
         </button>
+        {analysisRunning && !isStreamingOpen ? (
+          <CaseJobBadge kind="analysis" job={analysisJob} />
+        ) : (
         <button
           type="button"
           onClick={disabled ? undefined : handleRegenerate}
@@ -153,6 +168,7 @@ export default function RegenerateHeaderButton({
           )}
           <span>{isRegenerating ? "..." : tResults("regenerate")}</span>
         </button>
+        )}
       </div>
     );
     setHeaderActions(toolbar);
@@ -167,6 +183,9 @@ export default function RegenerateHeaderButton({
     handleRegenerate,
     openEntityDialog,
     tResults,
+    analysisRunning,
+    analysisJob,
+    isStreamingOpen,
   ]);
 
   return (
