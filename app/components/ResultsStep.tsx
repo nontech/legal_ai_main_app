@@ -12,6 +12,9 @@ import ShareCaseButton from "./ShareCaseButton";
 import type { SharedCaseView } from "@/lib/caseShare";
 import { useSetHeaderActions } from "./CaseHeaderActionsContext";
 import { CASE_REGENERATED_EVENT } from "./RegenerateHeaderButton";
+import CaseJobBadge from "./CaseJobBadge";
+import { useCaseJobs } from "@/hooks/useCaseJobs";
+import { isCaseJobRunning } from "@/lib/caseJobs";
 
 interface AnalysisResult {
   predicted_outcome?: any;
@@ -302,6 +305,11 @@ export default function ResultsStep({
   const setHeaderActions = useSetHeaderActions();
   const tResults = useTranslations("caseAnalysis.results");
 
+  // Background jobs for this case: badges, hidden actions, and a refresh when one finishes.
+  const caseJobs = useCaseJobs(readOnly ? null : effectiveCaseId, readOnly ? null : caseInfo, () => {
+    fetchResults(false);
+  });
+
   useEffect(() => {
     const handler = () => fetchResults(false);
     window.addEventListener(CASE_REGENERATED_EVENT, handler);
@@ -328,6 +336,14 @@ export default function ResultsStep({
     try {
       const response = await fetch(`/api/cases/${effectiveCaseId}`);
       const data = await response.json();
+
+      if (data.ok && data.data && !data.data.result && isCaseJobRunning(data.data.analysis_job)) {
+        // First analysis still running in the background: show progress, not an error.
+        setCaseInfo(data.data);
+        setError(null);
+        if (showLoading) setLoading(false);
+        return;
+      }
 
       if (!data.ok || !data.data?.result) {
         setError("No analysis results found");
@@ -453,6 +469,8 @@ export default function ResultsStep({
           onClose={() => {
             setIsGeneratingGamePlan(false);
             setIsGamePlanStreamingOpen(false);
+            // The job keeps running on the server; refresh so the badge shows.
+            fetchResults(false);
           }}
         />
 
@@ -471,7 +489,10 @@ export default function ResultsStep({
                   Game plan
                 </h3>
               </div>
-              {!readOnly && (
+              {!readOnly && caseJobs.gamePlanRunning && !isGamePlanStreamingOpen && (
+                <CaseJobBadge kind="game_plan" job={caseJobs.gamePlanJob} />
+              )}
+              {!readOnly && !(caseJobs.gamePlanRunning && !isGamePlanStreamingOpen) && (
               <button
                 onClick={handleGenerateGamePlan}
                 disabled={loading || isGeneratingGamePlan}
@@ -533,6 +554,17 @@ export default function ResultsStep({
     );
   }
 
+  if (!result && !error && caseJobs.analysisRunning) {
+    return (
+      <div className="flex min-h-[min(60vh,480px)] items-center justify-center px-4 py-12">
+        <div className="flex flex-col items-center gap-5 rounded-2xl border border-border-200/80 bg-surface-000 px-10 py-11 shadow-[0_20px_50px_-24px_rgba(18,24,38,0.15)]">
+          <LogoLoader size="md" />
+          <CaseJobBadge kind="analysis" job={caseJobs.analysisJob} />
+        </div>
+      </div>
+    );
+  }
+
   if (error || !result) {
     return (
       <div className="mx-auto max-w-lg rounded-2xl border border-critical-500/25 bg-critical-100/40 px-6 py-10 text-center shadow-sm">
@@ -565,6 +597,8 @@ export default function ResultsStep({
         onClose={() => {
           setIsStreamingOpen(false);
           setIsRegenerating(false);
+          // The job keeps running on the server; refresh so the badge shows.
+          fetchResults(false);
         }}
       />
 
@@ -583,6 +617,8 @@ export default function ResultsStep({
         onClose={() => {
           setIsGeneratingGamePlan(false);
           setIsGamePlanStreamingOpen(false);
+          // The job keeps running on the server; refresh so the badge shows.
+          fetchResults(false);
         }}
       />
 
@@ -694,7 +730,10 @@ export default function ResultsStep({
                 </span>
               </button>
             )}
-            {!readOnly && isAuthenticated && isOwner && !setHeaderActions && (
+            {!readOnly && caseJobs.analysisRunning && (
+              <CaseJobBadge kind="analysis" job={caseJobs.analysisJob} />
+            )}
+            {!readOnly && isAuthenticated && isOwner && !setHeaderActions && !caseJobs.analysisRunning && (
               <button
                 type="button"
                 onClick={handleRegenerate}

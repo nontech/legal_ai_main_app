@@ -911,7 +911,9 @@
         "witness_complete": "Witness Strategy Complete",
         "closing_strategy": "Crafting Closing Strategy",
         "closing_complete": "Closing Strategy Complete"
-      }
+      },
+      "backgroundNote": "You can leave this page. We keep working and save the result to your case.",
+      "backgroundEnded": "The game plan ended before it finished. Please try again."
     },
     "streamingAnalysis": {
       "completeTitle": "Analysis Complete!",
@@ -944,7 +946,8 @@
         "strategic_recommendations": "Strategic Recommendations",
         "executive_summary": "Executive Summary",
         "finalization": "Finalizing Results"
-      }
+      },
+      "backgroundNote": "You can leave this page. We keep working and save the result to your case."
     },
     "verdict": {
       "title": "Court Verdict",
@@ -1071,5 +1074,9 @@
     "tenancyStatusDesc": "Your position in the rental dispute",
     "tenant": "Tenant",
     "landlord": "Landlord"
+  },
+  "caseJobs": {
+    "analyzing": "Analyzing… {percent}%",
+    "buildingGamePlan": "Building game plan… {percent}%"
   }
 }
